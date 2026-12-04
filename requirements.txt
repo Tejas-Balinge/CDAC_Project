@@ -1,0 +1,15 @@
+ultralytics==8.4.226
+huggingface_hub
+transformers>=4.49,<6
+torch
+torchvision
+sentencepiece
+pillow
+paddlepaddle==3.2.2
+paddleocr==3.8.0
+opencv-python-headless
+matplotlib
+fastapi
+uvicorn
+python-multipart
+requests

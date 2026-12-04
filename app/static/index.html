@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shelf Intelligence</title>
+<script src="https://cdn.tailwindcss.com/3.4.16"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+</head>
+<body class="bg-slate-100 text-slate-800">
+<div class="md:flex min-h-screen">
+  <aside class="bg-[#0b1736] text-slate-200 md:w-60 md:shrink-0 p-4">
+    <div class="font-bold text-lg text-white">Shelf Intelligence</div>
+    <div class="text-xs text-slate-400 mb-4">Inventory &amp; compliance</div>
+    <nav id="nav" class="flex md:flex-col gap-1 overflow-x-auto"></nav>
+  </aside>
+  <main class="flex-1 min-w-0 p-4 md:p-8">
+    <div class="flex flex-wrap items-baseline justify-between gap-2 mb-4">
+      <h1 id="title" class="text-2xl font-semibold"></h1>
+      <div id="stamp" class="text-sm text-slate-500"></div>
+    </div>
+    <div id="banner" class="hidden mb-4 rounded-lg border px-4 py-3 text-sm"></div>
+    <div id="controls" class="hidden mb-4 bg-white rounded-xl shadow-sm p-4">
+      <div class="flex flex-wrap gap-3 items-center">
+        <label class="text-xs text-slate-600 flex items-center gap-1.5">Shelf
+          <select id="shelfSel" class="border rounded-lg px-2.5 py-1.5 text-sm bg-white"></select>
+        </label>
+        <label class="text-xs text-slate-600 flex items-center gap-1.5" title="Minimum SigLIP cosine similarity (lower = more lenient, higher = stricter)">Match threshold
+          <input id="threshSel" type="number" min="0.30" max="0.95" step="0.05" value="0.70" class="border rounded-lg px-2 py-1.5 text-sm w-20">
+        </label>
+        <input id="file" type="file" accept="image/*" class="text-sm">
+        <button id="upload" class="bg-blue-700 text-white rounded-lg px-4 py-2 text-sm disabled:opacity-50">Inspect upload</button>
+        <button id="sample" class="bg-[#0b1736] text-white rounded-lg px-4 py-2 text-sm disabled:opacity-50">Test with Sample Shelf</button>
+        <span id="busy" class="text-sm text-slate-500"></span>
+      </div>
+    </div>
+    <div id="view" class="space-y-4"></div>
+  </main>
+</div>
+<input id="refAdder" type="file" accept="image/*" multiple class="hidden">
+<script>
+const TABS=["Overview","Shelf Inspection","Product Catalog","Inventory Status","Planogram Compliance","Price Compliance","Analytics","Reports"];
+let tab=0, analytics=null, current=null, catalogData={products:[],shelves:{},default_shelf_id:"S1",sim_threshold:0.70};
+let charts=[], activeShelf="S1", editSku=null, quickReg=null, refTargetSku=null, draftSlots=null;
+const $=id=>document.getElementById(id);
+const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const pc=v=>v==null?"n/a":v+"%";
+const money=v=>v==null?"—":"₹"+v;
+const when=s=>s?s.replace("T"," ").slice(0,19)+" IST":"";
+const BADGE={Available:"g",Healthy:"g",Compliant:"g",Match:"g","Low Stock":"a",Misplaced:"a",medium:"a",Medium:"a",
+ "Stock Out":"r",Empty:"r",Mismatch:"r",high:"r",High:"r",Review:"v",low:"v","Tag Not Read":"s"};
+const CLS={g:["bg-green-100 text-green-800","✓"],a:["bg-amber-100 text-amber-800","▲"],r:["bg-red-100 text-red-800","✕"],v:["bg-violet-100 text-violet-800","?"],s:["bg-slate-200 text-slate-700","–"]};
+const badge=t=>{const c=CLS[BADGE[t]||"s"];return `<span class="inline-block whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium ${c[0]}">${c[1]} ${esc(t)}</span>`};
+const card=(title,body)=>`<section class="bg-white rounded-xl shadow-sm p-4">${title?`<h2 class="font-semibold mb-3">${title}</h2>`:""}${body}</section>`;
+const kpis=list=>`<div class="grid grid-cols-2 lg:grid-cols-4 gap-3">${list.map(([l,v,c])=>`<div class="bg-white rounded-xl shadow-sm p-4"><div class="text-xs text-slate-500">${l}</div><div class="text-3xl font-semibold ${c||""}">${esc(v)}</div></div>`).join("")}</div>`;
+const table=(heads,rows,empty="Nothing to show.")=>rows.length?`<div class="overflow-x-auto"><table class="w-full text-sm"><thead><tr class="text-left text-slate-500 border-b">${heads.map(h=>`<th class="py-2 pr-4 font-medium">${h}</th>`).join("")}</tr></thead><tbody>${rows.map(r=>`<tr class="border-b last:border-0 ${r.cls||""}">${r.cells.map(c=>`<td class="py-2 pr-4 align-top">${c}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`:`<p class="text-sm text-slate-500">${empty}</p>`;
+const needData=()=>card("",`<p class="text-sm">No inspection yet. Open <b>Shelf Inspection</b> and run the sample shelf.</p>`);
+
+async function api(url,opts){const r=await fetch(url,opts);const j=await r.json().catch(()=>({detail:r.statusText}));if(!r.ok)throw new Error(j.detail||r.statusText);return j}
+function banner(msg,kind){
+  const b=$("banner");
+  if(!msg){b.className="hidden";return}
+  b.textContent=msg;
+  const tone=kind==="error"?"bg-red-50 border-red-300 text-red-800":kind==="success"?"bg-green-50 border-green-300 text-green-800":"bg-amber-50 border-amber-300 text-amber-900";
+  b.className="mb-4 rounded-lg border px-4 py-3 text-sm "+tone;
+}
+function syncShelfSelect(){
+  const shelves=Object.keys(catalogData.shelves||{});
+  if(!shelves.length)shelves.push(catalogData.default_shelf_id||"S1");
+  if(!shelves.includes(activeShelf))activeShelf=shelves[0];
+  $("shelfSel").innerHTML=shelves.map(s=>`<option value="${esc(s)}" ${s===activeShelf?"selected":""}>${esc(s)}</option>`).join("");
+}
+async function refresh(id){
+  const [a,cat]=await Promise.all([api("/api/analytics"),api("/api/catalog")]);
+  analytics=a; catalogData=cat;
+  draftSlots=null;
+  syncShelfSelect();
+  const last=analytics.history.at(-1);
+  id=id||current?.id||last?.id;
+  current=id?await api("/api/inspection/"+id).catch(()=>null):null;
+  render();
+}
+async function run(file){
+  const form=new FormData(); if(file)form.append("file",file);
+  const shelf=$("shelfSel")?.value||activeShelf||"S1";
+  const thresh=$("threshSel")?.value||"0.70";
+  $("upload").disabled=$("sample").disabled=true;
+  $("busy").textContent="Running the three models… the first run can take a few minutes.";
+  try{
+    const r=await api(`/api/inspect?shelf_id=${encodeURIComponent(shelf)}&sim_threshold=${encodeURIComponent(thresh)}`,{method:"POST",body:form});
+    quickReg=null; banner("");
+    await refresh(r.id);
+  }catch(e){banner(e.message,"error")}
+  finally{$("upload").disabled=$("sample").disabled=false;$("busy").textContent=""}
+}
+function chart(id,type,labels,datasets,yMax,stacked=false){
+  if(!window.Chart)return;
+  charts.push(new Chart($(id),{type,data:{labels,datasets},options:{responsive:true,maintainAspectRatio:false,
+    interaction:{mode:"index",intersect:false},plugins:{legend:{display:datasets.length>1,labels:{usePointStyle:true}}},
+    scales:{y:{stacked,beginAtZero:true,suggestedMax:yMax,ticks:{precision:0},grid:{color:"#e2e8f0"}},x:{stacked,grid:{display:false}}}}}));
+}
+const bars=(label,data,color)=>({label,data,backgroundColor:color,borderColor:"#fff",borderWidth:1,maxBarThickness:36});
+const canvas=id=>`<div class="h-56 relative"><canvas id="${id}"></canvas></div>`;
+
+function renderQuickRegCard(){
+  if(!quickReg||!current)return "";
+  return card(`Register detected product (${esc(quickReg.slot||"detected box")}) — zero retraining`,
+    `<div class="flex flex-wrap gap-4 items-start">
+      <div class="shrink-0">
+        <canvas id="qr-canvas" width="120" height="160" class="rounded-lg border bg-slate-50"></canvas>
+        <div class="text-xs text-slate-500 mt-1 text-center">Cropped reference</div>
+      </div>
+      <form id="qr-form" class="flex-1 min-w-[240px] grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+        <label class="text-xs font-medium text-slate-600">Product Name *
+          <input id="qr-name" required placeholder="e.g. Dairy Milk" class="mt-1 w-full border rounded-lg px-2.5 py-1.5 text-sm font-normal">
+        </label>
+        <label class="text-xs font-medium text-slate-600">SKU Code
+          <input id="qr-sku" placeholder="Auto (e.g. P007)" class="mt-1 w-full border rounded-lg px-2.5 py-1.5 text-sm font-normal">
+        </label>
+        <label class="text-xs font-medium text-slate-600">Price (₹) *
+          <input id="qr-price" type="number" step="0.01" min="0" required placeholder="40" class="mt-1 w-full border rounded-lg px-2.5 py-1.5 text-sm font-normal">
+        </label>
+        <label class="text-xs font-medium text-slate-600">Expected Qty
+          <input id="qr-qty" type="number" min="1" value="2" required class="mt-1 w-full border rounded-lg px-2.5 py-1.5 text-sm font-normal">
+        </label>
+        <label class="text-xs font-medium text-slate-600">Shelf ID
+          <input id="qr-shelf" value="${esc(current.shelf_id)}" class="mt-1 w-full border rounded-lg px-2.5 py-1.5 text-sm font-normal">
+        </label>
+        <label class="text-xs font-medium text-slate-600">Planogram Slot (optional)
+          <input id="qr-slot" value="${esc(quickReg.slot||"")}" placeholder="e.g. A1" class="mt-1 w-full border rounded-lg px-2.5 py-1.5 text-sm font-normal">
+        </label>
+        <div class="sm:col-span-2 lg:col-span-3 flex gap-2">
+          <button type="submit" class="bg-blue-700 text-white rounded-lg px-4 py-2 text-sm">Save &amp; Register Product</button>
+          <button type="button" id="qr-cancel" class="border rounded-lg px-4 py-2 text-sm">Cancel</button>
+        </div>
+      </form>
+    </div>`);
+}
+
+function drawQuickRegPreview(){
+  const c=$("qr-canvas"); if(!c||!quickReg||!current)return;
+  const img=new Image();
+  img.onload=()=>{
+    const ctx=c.getContext("2d");
+    const sx=Math.max(0,quickReg.x1), sy=Math.max(0,quickReg.y1);
+    const sw=Math.max(1,quickReg.x2-sx), sh=Math.max(1,quickReg.y2-sy);
+    ctx.clearRect(0,0,c.width,c.height);
+    const scale=Math.min(c.width/sw,c.height/sh);
+    const dw=sw*scale, dh=sh*scale;
+    ctx.drawImage(img,sx,sy,sw,sh,(c.width-dw)/2,(c.height-dh)/2,dw,dh);
+  };
+  img.src=current.original_url;
+}
+
+function renderCatalogView(){
+  const prods=catalogData.products||[];
+  const shelves=Object.keys(catalogData.shelves||{});
+  if(!shelves.includes(activeShelf)&&shelves.length)activeShelf=shelves[0];
+  if(!draftSlots)draftSlots={...(catalogData.shelves?.[activeShelf]||{})};
+  const totalRefs=prods.reduce((s,p)=>s+(p.refs?.length||0),0);
+
+  const regForm=card("Register new product (no model retraining required)",
+    `<p class="text-xs text-slate-500 mb-3">Upload 1 or more clear photos of a product. SigLIP extracts visual embeddings automatically on the next inspection so you never need to retrain a model when adding shop items.</p>
+    <form id="cat-add-form" class="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+      <label class="text-xs font-medium text-slate-600">Product Name *
+        <input id="cat-name" required placeholder="e.g. Maggi Noodles" class="mt-1 w-full border rounded-lg px-2.5 py-1.5 text-sm font-normal">
+      </label>
+      <label class="text-xs font-medium text-slate-600">SKU Code (optional)
+        <input id="cat-sku" placeholder="Auto (e.g. P007)" class="mt-1 w-full border rounded-lg px-2.5 py-1.5 text-sm font-normal">
+      </label>
+      <label class="text-xs font-medium text-slate-600">Price (₹) *
+        <input id="cat-price" type="number" step="0.01" min="0" required placeholder="20" class="mt-1 w-full border rounded-lg px-2.5 py-1.5 text-sm font-normal">
+      </label>
+      <label class="text-xs font-medium text-slate-600">Expected Qty
+        <input id="cat-qty" type="number" min="1" value="2" required class="mt-1 w-full border rounded-lg px-2.5 py-1.5 text-sm font-normal">
+      </label>
+      <label class="text-xs font-medium text-slate-600">Shelf ID
+        <input id="cat-shelf" value="${esc(activeShelf)}" placeholder="S1" class="mt-1 w-full border rounded-lg px-2.5 py-1.5 text-sm font-normal">
+      </label>
+      <label class="text-xs font-medium text-slate-600">Planogram Slot (optional)
+        <input id="cat-slot" placeholder="e.g. B2 or C1" class="mt-1 w-full border rounded-lg px-2.5 py-1.5 text-sm font-normal">
+      </label>
+      <div class="sm:col-span-2 lg:col-span-3">
+        <label class="text-xs font-medium text-slate-600 block mb-1">Reference Photo(s) * <span class="font-normal text-slate-400">(1–3 front/angled photos recommended)</span></label>
+        <input id="cat-files" type="file" accept="image/*" multiple required class="text-sm">
+        <div id="cat-preview" class="flex flex-wrap gap-2 mt-2"></div>
+      </div>
+      <div class="sm:col-span-2 lg:col-span-3">
+        <button type="submit" class="bg-blue-700 text-white rounded-lg px-4 py-2 text-sm">Register Product</button>
+      </div>
+    </form>`);
+
+  const prodRows=prods.map(p=>{
+    const thumbs=(p.refs||[]).map(r=>`<div class="relative group inline-block">
+      <a href="${esc(r.url)}" target="_blank"><img src="${esc(r.url)}" alt="${esc(p.name)}" class="w-12 h-16 object-cover rounded border bg-slate-50"></a>
+      <button type="button" data-del-ref="${esc(p.sku)}|${esc(r.filename)}" title="Remove photo" class="hidden group-hover:flex items-center justify-center absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-red-600 text-white text-[10px]">×</button>
+    </div>`).join("");
+    const refCell=`<div class="flex flex-wrap items-center gap-1.5">${thumbs}<button type="button" data-add-ref="${esc(p.sku)}" class="border border-dashed border-slate-300 rounded px-2 py-1 text-xs text-slate-600 hover:bg-slate-50">+ Photo</button></div>`;
+    const slotBadges=(p.slots||[]).length?p.slots.map(s=>`<span class="inline-block rounded bg-slate-100 px-1.5 py-0.5 text-xs mr-1">${esc(s.shelf_id)}·${esc(s.slot)}</span>`).join(""):`<span class="text-xs text-slate-400">Unassigned</span>`;
+    if(editSku===p.sku){
+      return {cells:[
+        refCell,
+        `<code class="text-xs bg-slate-100 px-1.5 py-0.5 rounded">${esc(p.sku)}</code>`,
+        `<input id="ed-name" value="${esc(p.name)}" class="border rounded px-2 py-1 text-sm w-36">`,
+        `<input id="ed-price" type="number" step="0.01" min="0" value="${esc(p.price)}" class="border rounded px-2 py-1 text-sm w-20">`,
+        `<input id="ed-qty" type="number" min="1" value="${esc(p.expected_qty)}" class="border rounded px-2 py-1 text-sm w-16">`,
+        slotBadges,
+        `<div class="flex gap-1.5"><button type="button" data-save-sku="${esc(p.sku)}" class="bg-blue-700 text-white rounded px-2.5 py-1 text-xs">Save</button><button type="button" id="ed-cancel" class="border rounded px-2.5 py-1 text-xs">Cancel</button></div>`
+      ]};
+    }
+    return {cells:[
+      refCell,
+      `<code class="text-xs bg-slate-100 px-1.5 py-0.5 rounded">${esc(p.sku)}</code>`,
+      `<span class="font-medium">${esc(p.name)}</span>`,
+      money(p.price),
+      p.expected_qty,
+      slotBadges,
+      `<div class="flex gap-1.5"><button type="button" data-edit-sku="${esc(p.sku)}" class="border rounded px-2.5 py-1 text-xs hover:bg-slate-50">Edit</button><button type="button" data-del-sku="${esc(p.sku)}" class="border border-red-200 text-red-700 rounded px-2.5 py-1 text-xs hover:bg-red-50">Delete</button></div>`
+    ]};
+  });
+
+  const skuOpts=prods.map(p=>`<option value="${esc(p.sku)}">${esc(p.sku)} — ${esc(p.name)}</option>`).join("");
+  const slotEntries=Object.entries(draftSlots).sort((a,b)=>a[0].localeCompare(b[0]));
+  const planEditor=card("Shelf planogram editor",
+    `<div class="flex flex-wrap items-center gap-2 mb-3">
+      <label class="text-xs text-slate-600 flex items-center gap-1.5">Editing Shelf
+        <select id="plan-shelf-sel" class="border rounded-lg px-2.5 py-1.5 text-sm bg-white">${shelves.map(s=>`<option value="${esc(s)}" ${s===activeShelf?"selected":""}>${esc(s)}</option>`).join("")}</select>
+      </label>
+      <input id="new-shelf-id" placeholder="New shelf ID (e.g. S2)" class="border rounded-lg px-2.5 py-1.5 text-sm w-44">
+      <button type="button" id="create-shelf-btn" class="border rounded-lg px-3 py-1.5 text-sm hover:bg-slate-50">Create / Switch Shelf</button>
+    </div>`
+    +table(["Slot","Expected Product",""],slotEntries.map(([sl,sk])=>({cells:[
+      `<span class="font-mono font-medium">${esc(sl)}</span>`,
+      `<select data-slot-sku="${esc(sl)}" class="border rounded px-2 py-1 text-sm">${prods.map(p=>`<option value="${esc(p.sku)}" ${p.sku===sk?"selected":""}>${esc(p.sku)} — ${esc(p.name)}</option>`).join("")}</select>`,
+      `<button type="button" data-rm-slot="${esc(sl)}" class="text-red-700 text-xs underline">Remove</button>`
+    ]})),"No slots in this shelf yet. Add one below.")
+    +`<div class="flex flex-wrap items-center gap-2 mt-3 pt-3 border-t">
+      <input id="add-slot-id" placeholder="Slot (e.g. C1)" class="border rounded-lg px-2.5 py-1.5 text-sm w-32">
+      <select id="add-slot-sku" class="border rounded-lg px-2.5 py-1.5 text-sm bg-white">${skuOpts}</select>
+      <button type="button" id="add-slot-btn" class="border rounded-lg px-3 py-1.5 text-sm hover:bg-slate-50">Add Slot</button>
+      <button type="button" id="save-plan-btn" class="bg-[#0b1736] text-white rounded-lg px-4 py-1.5 text-sm ml-auto">Save Planogram (${esc(activeShelf)})</button>
+    </div>`);
+
+  return {
+    html: kpis([["Registered products",prods.length],["Reference photos",totalRefs],["Configured shelves",shelves.length],["Default match threshold",catalogData.sim_threshold]])
+      + regForm
+      + card("My Shop Catalog",table(["Reference Photos","SKU","Product","Price","Expected Qty","Planogram Slots","Actions"],prodRows,"No products registered yet."))
+      + planEditor,
+    after: ()=>{
+      $("cat-files").onchange=e=>{
+        const prev=$("cat-preview"); prev.innerHTML="";
+        [...e.target.files].forEach(f=>{
+          const img=document.createElement("img");
+          img.className="w-14 h-18 object-cover rounded border";
+          img.src=URL.createObjectURL(f);
+          prev.appendChild(img);
+        });
+      };
+      $("cat-add-form").onsubmit=async e=>{
+        e.preventDefault();
+        const fd=new FormData();
+        fd.append("name",$("cat-name").value);
+        if($("cat-sku").value.trim())fd.append("sku",$("cat-sku").value.trim());
+        fd.append("price",$("cat-price").value);
+        fd.append("expected_qty",$("cat-qty").value);
+        if($("cat-shelf").value.trim())fd.append("shelf_id",$("cat-shelf").value.trim());
+        if($("cat-slot").value.trim())fd.append("slot",$("cat-slot").value.trim());
+        [...$("cat-files").files].forEach(f=>fd.append("files",f));
+        try{
+          const created=await api("/api/catalog/products",{method:"POST",body:fd});
+          banner(`Registered ${created.name} (${created.sku}). It will be recognized on the next inspection without retraining.`,"success");
+          await refresh();
+        }catch(err){banner(err.message,"error")}
+      };
+      document.querySelectorAll("[data-add-ref]").forEach(btn=>btn.onclick=()=>{
+        refTargetSku=btn.dataset.addRef;
+        $("refAdder").value="";
+        $("refAdder").click();
+      });
+      document.querySelectorAll("[data-del-ref]").forEach(btn=>btn.onclick=async()=>{
+        const [sku,fname]=btn.dataset.delRef.split("|");
+        try{await api(`/api/catalog/products/${encodeURIComponent(sku)}/refs/${encodeURIComponent(fname)}`,{method:"DELETE"});banner("Reference photo removed.","success");await refresh()}
+        catch(err){banner(err.message,"error")}
+      });
+      document.querySelectorAll("[data-edit-sku]").forEach(btn=>btn.onclick=()=>{editSku=btn.dataset.editSku;render()});
+      if($("ed-cancel"))$("ed-cancel").onclick=()=>{editSku=null;render()};
+      document.querySelectorAll("[data-save-sku]").forEach(btn=>btn.onclick=async()=>{
+        const sku=btn.dataset.saveSku;
+        try{
+          await api(`/api/catalog/products/${encodeURIComponent(sku)}`,{method:"PUT",headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({name:$("ed-name").value,price:parseFloat($("ed-price").value),expected_qty:parseInt($("ed-qty").value,10)})});
+          editSku=null; banner(`Updated ${sku}.`,"success"); await refresh();
+        }catch(err){banner(err.message,"error")}
+      });
+      document.querySelectorAll("[data-del-sku]").forEach(btn=>btn.onclick=async()=>{
+        const sku=btn.dataset.delSku;
+        try{await api(`/api/catalog/products/${encodeURIComponent(sku)}`,{method:"DELETE"});banner(`Deleted ${sku} from catalog.`,"success");await refresh()}
+        catch(err){banner(err.message,"error")}
+      });
+      $("plan-shelf-sel").onchange=e=>{activeShelf=e.target.value;draftSlots={...(catalogData.shelves?.[activeShelf]||{})};render()};
+      $("create-shelf-btn").onclick=()=>{
+        const s=$("new-shelf-id").value.trim(); if(!s){banner("Enter a Shelf ID (e.g. S2).","error");return}
+        activeShelf=s; draftSlots={...(catalogData.shelves?.[s]||{})}; render();
+      };
+      document.querySelectorAll("[data-slot-sku]").forEach(sel=>sel.onchange=()=>{draftSlots[sel.dataset.slotSku]=sel.value});
+      document.querySelectorAll("[data-rm-slot]").forEach(btn=>btn.onclick=()=>{delete draftSlots[btn.dataset.rmSlot];render()});
+      $("add-slot-btn").onclick=()=>{
+        const sl=$("add-slot-id").value.trim().toUpperCase(), sk=$("add-slot-sku").value;
+        if(!/^[A-H][1-9]\d?$/.test(sl)){banner("Slot must look like A1, B2, C1.","error");return}
+        if(!sk){banner("Register at least one product first.","error");return}
+        draftSlots[sl]=sk; render();
+      };
+      $("save-plan-btn").onclick=async()=>{
+        try{
+          await api(`/api/planogram/${encodeURIComponent(activeShelf)}`,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({slots:draftSlots})});
+          banner(`Saved planogram for shelf ${activeShelf}.`,"success");
+          await refresh();
+        }catch(err){banner(err.message,"error")}
+      };
+    }
+  };
+}
+
+const VIEWS=[
+ ()=>{const k=analytics.kpis;return{html:kpis([["Total shelf rows",k.total_shelves],["Healthy",k.healthy,"text-green-700"],["Low stock",k.low_stock,"text-amber-600"],["Stock out",k.stock_out,"text-red-700"]])
+   +card("Shelf health trend (rows per inspection)",analytics.history.length?canvas("c0"):`<p class="text-sm text-slate-500">Run an inspection to start the trend.</p>`)
+   +card("Recent issues (latest inspection per shelf)",table(["Severity","Type","Slot","Detail"],analytics.recent_issues.map(i=>({cells:[badge(i.severity),esc(i.type),esc(i.slot),esc(i.message)]})),"No open issues.")),
+  after:()=>{const h=analytics.history.slice(-20);if(!h.length)return;const n=s=>h.map(x=>Object.values(x.row_health).filter(v=>v===s).length);
+   chart("c0","bar",h.map(x=>"#"+x.id),[bars("Healthy",n("Healthy"),"#0ca30c"),bars("Low stock",n("Low Stock"),"#fab219"),bars("Stock out",n("Stock Out"),"#d03b3b")],2,true)}}},
+ ()=>{if(!current)return{html:needData()};const m=current.metrics;
+   const img=(t,u)=>card(t,`<a href="${u}" target="_blank"><img src="${u}" alt="${t} shelf image" class="w-full rounded-lg"></a>`);
+   return{html:`<div class="grid xl:grid-cols-2 gap-4">${img("Original",current.original_url)}${img("Annotated",current.annotated_url)}</div>
+   <p class="text-xs text-slate-500">Green: correct · Red: empty or price mismatch · Amber: misplaced · Violet: unrecognised</p>`
+   +kpis([["Products detected",m.products_detected],["Empty spaces",m.empty_spaces],["Unknown / review",m.unknown_items],["Shelf occupancy",pc(m.occupancy)]])
+   +renderQuickRegCard()
+   +card("Detections",table(["Slot","Label","Status","Detector conf.","SKU similarity","Catalog"],current.detections.map(d=>({cells:[
+     esc(d.slot),esc(d.label),esc(d.status.replace("_"," ")),
+     d.det_conf==null?"—":d.det_conf.toFixed(2),
+     d.similarity==null?"—":d.similarity.toFixed(2),
+     d.class==="product"?`<button type="button" data-reg-det="${d.id}" class="rounded px-2 py-0.5 text-xs ${d.status==="unknown"?"bg-violet-700 text-white":"border text-slate-600 hover:bg-slate-50"}">${d.status==="unknown"?"Register SKU":"Use crop"}</button>`:"—"
+   ]})))),
+  after:()=>{
+    drawQuickRegPreview();
+    document.querySelectorAll("[data-reg-det]").forEach(btn=>btn.onclick=()=>{
+      const d=current.detections.find(x=>String(x.id)===btn.dataset.regDet);
+      if(!d)return;
+      quickReg={detection_id:d.id,slot:d.slot||"",x1:d.x1,y1:d.y1,x2:d.x2,y2:d.y2};
+      render();
+    });
+    if($("qr-cancel"))$("qr-cancel").onclick=()=>{quickReg=null;render()};
+    if($("qr-form"))$("qr-form").onsubmit=async e=>{
+      e.preventDefault();
+      const fd=new FormData();
+      fd.append("name",$("qr-name").value);
+      if($("qr-sku").value.trim())fd.append("sku",$("qr-sku").value.trim());
+      fd.append("price",$("qr-price").value);
+      fd.append("expected_qty",$("qr-qty").value);
+      if($("qr-shelf").value.trim())fd.append("shelf_id",$("qr-shelf").value.trim());
+      if($("qr-slot").value.trim())fd.append("slot",$("qr-slot").value.trim());
+      fd.append("inspection_id",String(current.id));
+      fd.append("detection_id",String(quickReg.detection_id));
+      try{
+        const created=await api("/api/catalog/products",{method:"POST",body:fd});
+        quickReg=null;
+        banner(`Registered ${created.name} (${created.sku}) from detected crop. Re-run inspection to recognize it across the shelf.`,"success");
+        await refresh();
+      }catch(err){banner(err.message,"error")}
+    };
+  }}},
+ renderCatalogView,
+ ()=>{if(!current)return{html:needData()};return{html:kpis([["Availability",pc(current.metrics.availability)],["Occupancy",pc(current.metrics.occupancy)],["SKUs needing restock",current.recommendations.length],["Units to restock",current.recommendations.reduce((s,r)=>s+r.quantity,0)]])
+   +card("Inventory",table(["Product","Slot","Expected","Detected","Availability","Status","Restock"],current.inventory.map(i=>({cells:[esc(i.product),esc(i.slot),i.expected,i.detected,pc(i.availability),badge(i.status),i.restock||"—"]}))))
+   +card("Restock recommendations",table(["Priority","Product","Slot","Quantity"],current.recommendations.map(r=>({cells:[badge(r.priority),esc(r.product),esc(r.slot),r.quantity]})),"Shelf is fully stocked."))}},
+ ()=>{if(!current)return{html:needData()};const rows=[...new Set(current.planogram.map(p=>p.slot[0]))];
+   const tone={Compliant:"border-green-500 bg-green-50",Misplaced:"border-amber-500 bg-amber-50",Empty:"border-red-500 bg-red-50",Review:"border-violet-500 bg-violet-50"};
+   const grid=actual=>rows.map(r=>{const s=current.planogram.filter(p=>p.slot[0]===r);return `<div class="grid gap-2 mb-2" style="grid-template-columns:repeat(${s.length},minmax(0,1fr))">${s.map(p=>`<div class="rounded-lg border-2 p-2 text-center min-w-0 ${actual?tone[p.state]:"border-slate-300"}"><div class="text-xs text-slate-500">${esc(p.slot)}</div><div class="text-sm font-medium break-words">${esc(actual?p.actual:p.expected)}</div>${actual?`<div class="mt-1">${badge(p.state)}</div>`:""}</div>`).join("")}</div>`}).join("");
+   const bad=current.issues.filter(i=>["Misplaced","Empty Slot","Unrecognised"].includes(i.type));
+   return{html:kpis([["Planogram compliance",pc(current.metrics.planogram_compliance)],["Violations",bad.length]])
+   +`<div class="grid xl:grid-cols-2 gap-4">${card("Expected",grid(false))}${card("Actual",grid(true))}</div>`
+   +card("Violation alerts",table(["Severity","Slot","Detail"],bad.map(i=>({cells:[badge(i.severity),esc(i.slot),esc(i.message)]})),"No violations."))}},
+ ()=>{if(!current)return{html:needData()};const m=current.metrics;return{html:kpis([["Price accuracy",pc(m.price_accuracy)],["Prices checked",m.tags_checked],["Mismatches",current.prices.filter(p=>p.status==="Mismatch").length],["Tags not read",m.tags_not_read]])
+   +card("Catalog vs. shelf price",table(["Slot","Product","Catalog","On shelf","OCR text","Status"],current.prices.map(p=>({cls:p.status==="Mismatch"?"bg-red-50":"",cells:[esc(p.slot),esc(p.product),money(p.catalog_price),money(p.detected_price),esc(p.ocr_text)+(p.corrected?' <span class="text-xs text-amber-700">(₹ misread, repaired)</span>':""),badge(p.status)]})),"No recognised products to price-check."))}},
+ ()=>{const h=analytics.history.slice(-20);if(!h.length)return{html:needData()};return{html:`<div class="grid xl:grid-cols-3 gap-4">${card("Occupancy %",canvas("c1"))}${card("Planogram compliance %",canvas("c2"))}${card("Price accuracy %",canvas("c3"))}</div>`
+   +card("Data",table(["Inspection","Input","Occupancy","Planogram","Price accuracy"],[...h].reverse().map(x=>({cells:["#"+x.id,esc(x.input),pc(x.occupancy),pc(x.planogram_compliance),pc(x.price_accuracy)]})))),
+  after:()=>{["occupancy","planogram_compliance","price_accuracy"].forEach((k,i)=>chart("c"+(i+1),"bar",h.map(x=>"#"+x.id),[{label:k.replace("_"," "),data:h.map(x=>x[k]),backgroundColor:"#2a78d6",borderRadius:4,maxBarThickness:28}],100))}}},
+ ()=>({html:card("Inspection history",table(["ID","Shelf","Time","Input","Availability","Planogram","Report"],[...analytics.history].reverse().map(x=>({cells:["#"+x.id,esc(x.shelf_id),esc(when(x.created_at)),esc(x.input),pc(x.availability),pc(x.planogram_compliance),`<a class="text-blue-700 underline whitespace-nowrap" href="/api/reports/${x.id}">Download CSV</a>`]})),"No inspections yet."))})
+];
+function render(){
+  charts.forEach(c=>c.destroy());charts=[];
+  $("nav").innerHTML=TABS.map((t,i)=>`<button data-i="${i}" class="text-left whitespace-nowrap rounded-lg px-3 py-2 text-sm ${i===tab?"bg-blue-600 text-white":"hover:bg-white/10"}">${t}</button>`).join("");
+  $("title").textContent=TABS[tab]==="Price Compliance"?"Price Compliance (OCR)":TABS[tab];
+  $("controls").classList.toggle("hidden",TABS[tab]!=="Shelf Inspection");
+  $("stamp").textContent=current?`Inspection #${current.id} · ${current.shelf_id} · ${when(current.created_at)}`:"";
+  if(TABS[tab]==="Shelf Inspection"&&current?.meta.detection_source==="sample_layout_fallback")banner("Sample mode: the YOLO detector did not match the synthetic drawing, so the known sample box positions were used. SKU matching and OCR ran normally. Uploaded photos never use this fallback.");
+  else if(!$("banner").className.includes("red")&&!$("banner").className.includes("green"))banner("");
+  if(!analytics)return;
+  const v=VIEWS[tab]();$("view").innerHTML=v.html;v.after?.();
+}
+$("nav").onclick=e=>{const i=e.target.dataset.i;if(i!==undefined){tab=+i;banner("");render()}};
+$("shelfSel").onchange=e=>{activeShelf=e.target.value};
+$("sample").onclick=()=>run();
+$("upload").onclick=()=>{const f=$("file").files[0];f?run(f):banner("Choose an image first.","error")};
+$("refAdder").onchange=async e=>{
+  if(!refTargetSku||!e.target.files.length)return;
+  const fd=new FormData();
+  [...e.target.files].forEach(f=>fd.append("files",f));
+  try{await api(`/api/catalog/products/${encodeURIComponent(refTargetSku)}/refs`,{method:"POST",body:fd});banner(`Added reference photo(s) for ${refTargetSku}.`,"success");await refresh()}
+  catch(err){banner(err.message,"error")}
+  finally{refTargetSku=null}
+};
+refresh().catch(e=>banner(e.message,"error"));
+</script>
+</body>
+</html>
